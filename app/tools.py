@@ -1,0 +1,198 @@
+import json
+import numpy as np
+
+from app.embeddings import embed
+from app.rag import search_notes
+
+from app.store import RESUME, card, conn
+
+TOOLS = [
+    {
+        "name": "filter_vacancies", # это имя по которому модель будет просить вызвать инструмент (фильтрование вакансий)
+        "description":"Отфильтровать вакансии из базы по точным условиям: минимальная зарплата, валюта, формат работы, слово в тексте. Возвращает ВСЕ подходящие - используй, когда нужно посчитать вакансии или нужны точные условия.", # говорит когда filter_vacancies нужно вызывать (модель выбирает инструмент именно по тексту который написан в description)
+        "input_schema": { # тут какие параметры можно передать и каких они типов
+            "type": "object",
+            "properties": {
+                "min_salary": {"type": "integer", "description": "Нижняя граница зарплаты в валюте currency"},
+                "currency": {"type": "string", "enum": ["RUB", "USD", "EUR"]},
+                "format": {"type": "string", "enum":["удаленно", "гибрид", "офис"]},
+                "keyword": {"type": "string", "description": "Слово которое должно быть в названии или тексте, например Go или RAG"}
+            },
+        },
+    },
+    {
+        "name": "get_resume",
+        "description": "Вернуть резюме пользователя. Вызывай, когда нужно сравнить вакансию с опытом пользователя или написать сопроводительное письмо.",
+        "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "get_vacancy",
+        "description": "Вернуть полный текст вакансии по id.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"vacancy_id": {"type": "integer"}},
+            "required": ["vacancy_id"]
+        },
+    },
+    {
+        "name": "add_application",
+        "description": "Добавить отклик в трекер откликов. Вызывай, только когда пользователь попросил откликнуться или добавить вакансию в трекер.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "company": {"type": "string"},
+                "position": {"type": "string"},
+                "vacancy_id": {"type": "integer", "description": "id вакансии из бызы, если она там есть"},
+                "note": {"type": "string", "description": "Короткая заметка: почему подходит, на что обратить внимание"}
+            },
+            "required": ["company", "position"],
+        },
+    },
+    {
+        "name": "list_applications",
+        "description": "Показать все отклики пользователя из трекера.",
+        "input_schema": {"type": "object", "properties": {}}
+    },
+    {
+        "name": "update_application_status",
+        "description": "Поменять статус существующего отклика. Вызывай, только когда пользователь просит отметить собеседование, оффер или отказ.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "application_id": {"type": "integer", "description": "id отклика из list_application"},
+                "status": {
+                    "type": "string",
+                    "enum": ["sent", "interview", "offer", "rejected"],
+                },
+            },
+            "required": ["application_id", "status"],
+        },
+    },
+    {
+        "name": "delete_application",
+        "description": "Удалить отклик. Вызывай, только когда пользователь просит удалить отклик.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "application_id": {"type": "integer", "description": "id отлика из list_application"}
+            },
+            "required": ["application_id"],
+        },
+    },
+    {
+        "name": "search_vacancies",
+        "description": "Найти вакансии по смыслу запроса, например 'бэкенд с нейросетями' или 'Go в финтехе'. Вызывай, когда пользователь описывает вакансию словами. Возвращает самые похожие, а не все подходящие.",
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Что ищем, своими словами"},
+                "limit": {"type": "integer", "description": "Сколько вакансий вернуть, по умолчанию 5"}
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "search_notes",
+        "description": "Найти в заметках пользователя с прошлых собеседований, что спрашивали в компаниях: вопросы, задачи, этапы. Вызывай на вопросы про подготовку к собесу и про конкретные компании.",
+        "input_schema": {
+            "type": "object",
+            "properties": {"query": {"type": "string", "description": "Что ищем, например, вопросы по RAG или Гейтвей Лабс лайвкодинг"}},
+            "required": ["query"],
+        },
+    },
+]
+
+def filter_vacancies(min_salary=None, currency=None, format=None, keyword=None):
+    sql = "SELECT id, title, company, format, salary_from, salary_to, currency FROM vacancies WHERE true"
+
+    params = []
+    if min_salary is not None:
+        sql += " AND salary_to <= %s"
+        params.append(min_salary)
+    if currency:
+        sql += " AND currency = %s"
+        params.append(currency)
+    if format:
+        sql += " AND format = %s"
+        params.append(format)
+    if keyword:
+        sql += " AND (title ILIKE %s OR text ILIKE %s)"
+        params += [f"%{keyword}%", f"%{keyword}%"]
+    rows = conn.execute(sql + " ORDER BY id", params).fetchall()
+    return [card(r) for r in rows]
+
+def get_resume():
+    return RESUME
+
+def get_vacancy(vacancy_id):
+    row = conn.execute("SELECT text FROM vacancies WHERE id = %s", (vacancy_id)).fetchone()
+    return row["text"] if row else "Вакансия не найдена"
+
+def add_application(company, position, vacancy_id=None, note=""):
+    row = conn.execute("""
+        INSERT INTO applications (company, position, vacancy_id, note)
+        VALUES (%s, %s, %s, %s)
+        RETURNING id, company, position, vacancy_id, status, note
+    """,(company, position, vacancy_id, note)).fetchone()
+    return {"added": row}
+
+def list_applications():
+    return conn.execute(
+        "SELECT id, company, position, vacancy_id, status, note FROM applications ORDER BY id DESC").fetchall()
+
+def update_application_status(application_id, status):
+    row = conn.execute(
+        """
+        UPDATE applications
+        SET status = %s
+        WHERE id = %s
+        RETURNING id, company, position, vacancy_id, status, note
+        """,
+        (status, application_id),
+    ).fetchone()
+    return {"updated": row} if row else "Отклик не найден"
+
+def delete_application(application_id):
+    row = conn.execute(
+        """
+        DELETE FROM applications
+        WHERE id = %s
+        RETURNING id, company, position, vacancy_id, status, note
+        """,
+        (application_id,),
+    ).fetchone()
+    return {"deleted": row} if row else "Отклик не найден"
+
+def search_vacancies(query, limit=5):
+    query_vector = np.array(embed([query])[0])
+
+    rows = conn.execute(
+        """
+        SELECT id, title, company, format, salary_from, salary_to, currency, 
+        1 - (embedding <=> %s) AS similarity
+        FROM vacancies
+        ORDER BY embedding <=> %s
+        LIMIT %s
+        """,
+        (query_vector, query_vector, limit)
+    ).fetchall()
+
+    return [{**card(r), "similarity": round(r["similarity"], 2)} for r in rows]
+
+FUNCTIONS = {
+    "filter_vacancies": filter_vacancies,
+    "get_resume": get_resume,
+    "get_vacancy": get_vacancy,
+    "add_application": add_application,
+    "list_applications": list_applications,
+    "update_application_status": update_application_status,
+    "delete_application": delete_application,
+    "search_vacancies": search_vacancies,
+    "search_notes": search_notes
+}
+
+def run_tool(name: str, args: dict) -> str:
+    # name = "filter_vacancies", args = {"min_salary": 300000, "currency": "RUB"}
+
+    result = FUNCTIONS[name](**args)
+    return result if isinstance(result, str) else json.dumps(result, ensure_ascii=False)
