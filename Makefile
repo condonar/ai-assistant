@@ -2,7 +2,7 @@ include .env
 export
 
 db-start:
-	@docker compose up db -db
+	@docker compose up db -d
 db-stop:
 	@docker compose down db
 

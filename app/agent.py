@@ -1,6 +1,12 @@
 from anthropic import Anthropic
 from dotenv import load_dotenv
 
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_protocol.protocol import MessageStartData
+from langgraph.errors import GraphRecursionError
+from langgraph.graph import END, START, MessagesState, StateGraph
+
 from app.tools import TOOLS, run_tool
 
 load_dotenv()
@@ -22,43 +28,84 @@ SYSTEM = """Ты - карьерный ассистент разработчик�
 
 MAX_STEPS = 8
 
+llm = ChatAnthropic(model=MODEL, max_tokens=2048, max_retries=3).bind_tools(TOOLS)
+
+NEED_CONFIRM = {"add_application", "update_application_status"}
+YES = {"да", "ок", "подтверждаю", "добавляй", "давай", "го", "yes", "go"}
+
+def call_model(state: MessagesState):
+    response = llm.invoke([SystemMessage(SYSTEM)] + state["messages"])
+    return {"messages":[response]}
+
+def call_tools(state: MessagesState):
+    results = []
+    for call in state["messages"][-1].tool_calls:
+        try:
+            output = run_tool(call["name"], call["args"])
+        except Exception as e:
+            output = f"Ошибка: {e}"
+        results.append(ToolMessage(content=output, name=call["name"], tool_call_id=call["id"]))
+    return {"messages": results}
+
+def ask_confirm(state: MessagesState):
+    results = []
+    for call in state["messages"][-1].tool_calls:
+        results.append(ToolMessage(
+            content="Не выполнено. Сначало спроси у пользователя подтверждение: какая компания и должность."
+                    "Выполни, только когда он ответит да.",
+            name=call["name"],
+            tool_call_id=call["id"]
+        ))
+        return {"messages": results}
+
+def user_confirmed(state: MessagesState) -> bool:
+    for message in reversed(state["messages"]):
+        if isinstance(message, HumanMessage):
+            return message.text.strip().lower().rstrip("!.") in YES
+    return False
+
+def route(state: MessagesState) -> str:
+    calls = state["messages"][-1].tool_calls
+    if not calls:
+        return END
+    if any(c["name"] in NEED_CONFIRM for c in calls) and not user_confirmed(state):
+        return "ask_confirm"
+    return "tools"
+
+graph = StateGraph(MessagesState)
+
+graph.add_node("model", call_model)
+graph.add_node("tools", call_tools)
+graph.add_node("ask_confirm", ask_confirm)
+
+graph.add_edge(START, "model")
+graph.add_conditional_edges("model", route, ["tools", "ask_confirm", END])
+graph.add_edge("ask_confirm", "model")
+graph.add_edge("tools", "model")
+
+agent = graph.compile()
+
 def run_agent(messages: list[dict]):
-    messages = list(messages)
-
-    for _ in range(MAX_STEPS):
-        with client.messages.stream(
-            model=MODEL,
-            max_tokens=2048,
-            system=SYSTEM,
-            tools=TOOLS,
-            messages=messages,
-        ) as stream:
-            for text in stream.text_stream:
-                yield {"type": "text", "text": text}
-            response = stream.get_final_message()
-
-        if response.stop_reason != "tool_use":
-            return
-
-        messages.append({"role": "assistant", "content": response.content})
-
-        results = []
-
-        for block in response.content:
-            if block.type != "tool_use":
-                continue
-
-            yield {"type": "tool_call", "name": block.name, "input": block.input}
-
-            try:
-                output, is_error = run_tool(block.name, block.input), False
-            except Exception as e:
-                output, is_error = f"Ошибка: {e}", True
-            yield {"type": "tool_result", "name": block.name, "output": output[:300]}
-
-            results.append({"type": "tool_result", "tool_use_id": block.id, "content": output, "is_error": is_error})
-
-        messages.append({"role": "user", "content": results})
-
-        yield {"type": "text", "text": "\n\n"}
-    yield {"type": "text", "text": "\n\nОстановился: слишком много шагов. Уточни задачу."}
+    try:
+        for mode, data in agent.stream(
+            {"messages": messages},
+            {"recursion_limit": MAX_STEPS*2},
+            stream_mode=["messages", "updates"],
+        ):
+            if mode == "messages":
+                chunk, meta = data
+                if meta["langgraph_node"] == "model" and chunk.text:
+                    yield {"type": "text", "text": chunk.text}
+            else:
+                for node, update in data.items():
+                    for message in update["messages"]:
+                        # Узел model попросил инструменты - возвращаем желтые плашки
+                        if node == "model":
+                            for call in message.tool_calls:
+                                yield {"type": "tool_call", "name": call["name"], "input": call["args"]}
+                        # Узел tools вернул результаты - показываем их в плашке
+                        else:
+                            yield {"type": "tool_result", "name": message.name, "output": message.content[:300]}
+                            yield {"type": "text", "text": "\n\n"}
+    except GraphRecursionError:
+        yield {"type": "text", "text": "\n\nОстановился: слишком много шагов. Уточни задачу"}
