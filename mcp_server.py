@@ -1,0 +1,24 @@
+from mcp.server.mcpserver import MCPServer
+
+from app import tools
+
+mcp = MCPServer("career-assistant")
+
+@mcp.tool()
+def search_vacancies(query: str, limit: int = 5) -> list[dict]:
+    return tools.search_vacancies(query, limit)
+
+@mcp.tool()
+def get_vacancy(vacancy_id: int) -> str:
+    return tools.get_vacancy(vacancy_id)
+
+@mcp.tool()
+def search_notes(query: str) -> list[dict]:
+    return tools.search_notes(query)
+
+@mcp.tool()
+def list_application() -> list[dict]:
+    return tools.list_applications()
+
+if __name__ == "__main__":
+    mcp.run()
